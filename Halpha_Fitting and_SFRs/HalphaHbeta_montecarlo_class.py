@@ -278,5 +278,84 @@ class HalphaLineFittingandSFRS:
 
         return reduced_chi_squared 
 
+    def compute_uncorrected_flux(self, amp, sigma):
+
+        """Compute the uncorrected flux of the line from the area under the Gaussian"""
+
+        flux = amp * sigma * np.sqrt(2 * np.pi)
+        return flux
+
+    def grating_correction(self, path_1, path_2):
+
+        """Correct for flux variations in different gratings. If the g235m grating is 
+        present for the target, normalise the other gratings to it.
+
+        NB: If possible, grating 2 should be g235m and grating 1 should be the other two,
+        we are scaling the gratings to match g235m
+        """
+
+        #Catch overlapping parts of spectra between gratings
+        data_1 = np.loadtxt(path_1)
+        data_2 = np.loadtxt(path_2)
+
+        wavelengths_1, flux_1 = data_1[:,0], data_1[:,1]
+        wavelengths_2, flux_2 = data_2[:,0], data_2[:,1]
+        #Lower and upper limits of overlapping region
+        lower_limit = max(np.nanmin(wavelengths_1), np.nanmin(wavelengths_2))
+        upper_limit = min(np.nanmax(wavelengths_1), np.nanmax(wavelengths_2))
+
+        #Ranges in each file that overlap with the other file being compared
+        overlap_in_1 = data_1[(wavelengths_1 >= lower_limit) & (wavelengths_1 <= upper_limit)]
+        overlap_in_2 = data_2[(wavelengths_2 >= lower_limit) & (wavelengths_2 <= upper_limit)]
+
+        overlap_wavelengths_in_1 = overlap_in_1[:,0]
+        overlap_wavelengths_in_2 = overlap_in_2[:,0]
+        overlap_flux_in_1 = overlap_in_1[:,1]
+        overlap_flux_in_2 = overlap_in_2[:,1]
+
+        #Interpolate such that grating 2 now has fluxes at wavelengths that match
+        #wavelengths in grating 1
+        #Simple linear interpolation
+
+        interp_flux_in_2 = np.interp(overlap_wavelengths_in_1, overlap_wavelengths_in_2, overlap_flux_in_2)
+        #Mask to remove chip gaps and nans
+        valid_mask = (np.isfinite(overlap_flux_in_1) & np.isfinite(interp_flux_in_2)
+                      & (overlap_flux_in_1 != 0) & (interp_flux_in_2 != 0))
+        
+
+        #Compute scale factor for grating conversion
+        #The flux ratio at each point will be slightly different, take the standard
+        #error on mean as uncertainty
+
+        scaling_dist = interp_flux_in_2[valid_mask] / overlap_flux_in_1[valid_mask]
+        scale_factor = np.median(scaling_dist)
+        #I don't know what the actual error should be - just guess the stddev
+        scale_factor_err = np.std(scaling_dist)
+
+        #flux in grating 1 scaled to match flux in grating 2
+        corrected_flux_in_1 = scale_factor * overlap_flux_in_1[valid_mask]
+
+        return corrected_flux_in_1, scale_factor_err, scale_factor
+
+    
+
+
+
+
+
+        
+
+
+
+
+
+        
+
+
+
+
+
+
+
         
     
