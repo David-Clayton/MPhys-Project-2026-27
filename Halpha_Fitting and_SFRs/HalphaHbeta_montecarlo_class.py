@@ -2,6 +2,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from astropy.table import Table 
 from astropy.modeling import models,fitting
+from astropy.cosmology import FlatLambdaCDM
+import astropy.units as u
 import re
 from pathlib import Path
 import pyneb as pn
@@ -278,9 +280,9 @@ class HalphaLineFittingandSFRS:
 
         return reduced_chi_squared 
 
-    def compute_uncorrected_flux(self, amp, sigma):
+    def compute_flux(self, amp, sigma):
 
-        """Compute the uncorrected flux of the line from the area under the Gaussian"""
+        """Compute the flux of the line from the area under the Gaussian"""
 
         flux = amp * sigma * np.sqrt(2 * np.pi)
         return flux
@@ -337,7 +339,155 @@ class HalphaLineFittingandSFRS:
 
         return corrected_flux_in_1, scale_factor_err, scale_factor
 
+    def absorption_correction(self, obs_ha_flux, obs_hb_flux):
+        """Apply stellar absorption correction factors from Stanton+26"""
+
+        corr_ha_flux = 1.001 * obs_ha_flux
+        corr_hb_flux = 1.009 * obs_hb_flux
+
+        return corr_ha_flux, corr_hb_flux
     
+    def dust_correction(self, obs_ha_flux, obs_hb_flux):
+
+        """Correct the intrinsic hydrogen fluxes for dust extinction, 
+        starting from the theoretical ratio Ha/Hb = 2.86"""
+
+        #Intrinsic flux ratio
+        Ha_Hb_intr = 2.86
+        #Extinction ratio of Ha to Hb (magnitudes) Cardelli 1989 Milky Way dust curve (check paper)
+        A_Ha_A_hb = 1.424
+        #Observed flux ratio (R)
+        R = obs_ha_flux / obs_hb_flux
+        #Extinction at Halpha
+        A_Ha = 5.9 * np.log10(R / 2.86)
+        A_Hb = 1.424 * A_Ha
+
+        #Adjust observed fluxes for dust extinction
+        intr_Ha_flux = obs_ha_flux * 10 ** (0.4*A_Ha)
+        intr_Hb_flux = obs_hb_flux * 10 ** (0.4*A_Hb)
+
+        return intr_Ha_flux, intr_Hb_flux
+
+    def get_sfr(self, intr_Ha_flux):
+
+        """Calculate the SFR from the dust & absorption corrected Halpha luminosity"""
+
+        #Need to specify the cosmology to accurately compute the distance
+        cosmology = FlatLambdaCDM(H0=70 * u.km / u.s / u.Mpc, Tcmb0=2.725 * u.K, Om0=0.3, Ode0 = 0.7)
+
+        lumin_distance = cosmology.luminosity_distance(self.redshift).to(u.cm)
+        #Remember flux units at present are 10^20 erg/s/cm^-2
+        Ha_lumin = 4 * np.pi * lumin_distance ** 2 * intr_Ha_flux / 1e20
+        #Use luminosity - SFR relation from Scholte+25
+        sfr_Ha = 3.236e-42 * Ha_lumin
+
+        return sfr_Ha
+
+    def monte_carlo(self, no_realisations = 500):
+        """Perform the analysis over numerous realisations to get uncertainties"""
+
+        if not self.valid:
+            return None
+        
+        mask_alpha = self.halpha_mask(self.redshift, self.wavelengths)
+        wavelengths_alpha = self.wavelengths[mask_alpha]
+        flux_alpha = self.flux[mask_alpha]
+        flux_err_alpha = self.flux_err[mask_alpha]
+
+        mask_beta = self.hbeta_mask(self.redshift, self.wavelengths)
+        wavelengths_beta = self.wavelengths[mask_beta]
+        flux_beta = self.flux[mask_beta]
+        flux_err_beta = self.flux_err[mask_beta]
+
+        fluxha_gauss_dist = np.zeros(no_realisations)
+        fluxhb_gauss_dist = np.zeros(no_realisations)
+        redshift_gauss_dist = np.zeros(no_realisations)
+
+        sfr_gauss_dist = np.zeros(no_realisations)
+    
+
+        #Initial guess of model for all N realisations
+        fit_results_a = self.model_fit(line = "Ha")
+        fit_results_b = self.model_fit(line = "Hb")
+
+        if fit_results_a is None or fit_results_b is None:
+            return None
+        
+        model_guess_a, fitter_a = fit_results_a
+        model_guess_b, fitter_b = fit_results_b
+        #Check if tying worked
+        #print(model_guess.stddev_1.value, model_guess.stddev_2.value)
+        #print(model_guess.mean_1.value, (6716/6731) * model_guess.mean_2.value)
+
+        #Check chi-squared of fit to see if we should go through with the Monte Carlo
+        reduced_chi_squared_a = self.chi_squared_test(model_guess_a, line = "Ha")
+        print(f"Halpha reduced chi-squared for target {self.target_id} with disperser {self.disperser} ={reduced_chi_squared_a}" )
+        reduced_chi_squared_b = self.chi_squared_test(model_guess_b, line = "Hb")
+        print(f"Hbeta reduced chi-squared for target {self.target_id} with disperser {self.disperser} ={reduced_chi_squared_b}" )
+
+        if reduced_chi_squared_a > 2.0 or reduced_chi_squared_b > 2.0:
+            print(f"Chi-squared test failed for target {self.target_id} with disperser {self.disperser}.")
+            self.valid = False
+            return None
+
+        #Run MC
+        for i in range(no_realisations):
+            realisation_alpha = np.random.normal(loc = flux_alpha, scale = flux_err_alpha)
+            realisation_beta = np.random.normal(loc = flux_beta, scale = flux_err_beta)
+
+            initial_guess_alpha = model_guess_a.copy()
+            fit_to_model_alpha = fitter_a(initial_guess_alpha, wavelengths_alpha, realisation_alpha, weights = 1 / self.flux_err[mask_alpha], maxiter=100)
+            amp_ha, mean_ha, sigma_ha = fit_to_model_alpha.parameters[2:]
+
+            initial_guess_beta = model_guess_b.copy()
+            fit_to_model_beta = fitter_b(initial_guess_beta, wavelengths_beta, realisation_beta, weights = 1 / self.flux_err[mask_beta], maxiter=100)
+            amp_hb, mean_hb, sigma_hb = fit_to_model_beta.parameters[2:]
+
+            #Apply corrections
+            ha_uncorr_flux = amp_ha * sigma_ha * np.sqrt(2 * np.pi)
+            hb_uncorr_flux = amp_hb * sigma_hb * np.sqrt(2 * np.pi)
+
+            #Dust correction
+            ha_intr_flux, hb_intr_flux = self.dust_correction(ha_uncorr_flux, hb_uncorr_flux)
+
+            #Convert to SFR
+            sfr_ha = self.get_sfr(ha_intr_flux)
+
+            sfr_gauss_dist[i] = sfr_ha
+            fluxha_gauss_dist[i] = ha_intr_flux
+            redshift_gauss_dist[i] = mean_ha / 6563 - 1
+
+        #Take medians and errors from distributions
+
+        fluxha = np.nanmedian(fluxha_gauss_dist)
+        fluxha_error_upper = np.nanpercentile(fluxha_gauss_dist, 84) - fluxha
+        fluxha_error_lower = fluxha - np.nanpercentile(fluxha_gauss_dist, 16)
+        fluxha_error = (fluxha_error_upper + fluxha_error_lower) / 2
+
+        redshift_median = np.nanmedian(redshift_gauss_dist)
+        redshift_error_upper = np.nanpercentile(redshift_gauss_dist, 84) - redshift_median
+        redshift_error_lower = redshift_median - np.nanpercentile(redshift_gauss_dist, 16)
+        
+        redshift = np.nanmedian(redshift_gauss_dist)
+        redshift_error = (redshift_error_upper + redshift_error_lower) / 2
+
+        sfr = sfr_median = np.nanmedian(sfr_gauss_dist)
+        sfr_error_upper = np.nanpercentile(sfr_gauss_dist, 84) - sfr_median
+        sfr_error_lower = sfr_median - np.nanpercentile(sfr_gauss_dist, 16)
+
+        print(f"SFR = {sfr_median} + {sfr_error_upper} -{sfr_error_lower} solar masses yr^-1")
+
+        return (fluxha, fluxha_error,
+                redshift, redshift_error, sfr, sfr_error_upper, sfr_error_lower)
+
+        
+
+
+    
+
+    
+
+
 
 
 

@@ -25,15 +25,13 @@ flux_rows = []
 flux_header = [
     "target_id",
     "disperser",
-    "flux6716",
-    "flux6716_err",
-    "flux6731",
-    "flux6731_err",
+    "fluxha",
+    "fluxha_err",
     "redshift",
     "redshift_err",
-    "n_e",
-    "n_e_err_upper",
-    "n_e_err_lower",
+    "sfr",
+    "sfr_err_upper",
+    "sfr_err_lower",
     
 ]
 files = sorted(input_dir.glob("spec1d_*.txt"))
@@ -64,10 +62,10 @@ for index, file_path in enumerate(sorted(input_dir.glob("spec1d_*.txt"))):
 
     print(f"File no. {index + 1} out of {len(files)} processed.")
 
-#with open("sii_fluxes.csv", "w", newline="") as file:
-    #writer = csv.writer(file)
-    #writer.writerow(flux_header)
-    #writer.writerows(flux_rows)
+with open("ha_fluxes.csv", "w", newline="") as file:
+    writer = csv.writer(file)
+    writer.writerow(flux_header)
+    writer.writerows(flux_rows)
 
 time_1 = time()
 print(f"Processing completed in {time_1 - time_0:.2f} seconds")
