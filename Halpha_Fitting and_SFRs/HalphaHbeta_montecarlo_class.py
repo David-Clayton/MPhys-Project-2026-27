@@ -2,7 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from astropy.table import Table 
 from astropy.modeling import models,fitting
-from astropy.cosmology import FlatLambdaCDM
+from astropy.cosmology import LambdaCDM
 import astropy.units as u
 import re
 from pathlib import Path
@@ -302,7 +302,7 @@ class HalphaLineFittingandSFRS:
 
         wavelengths_1, flux_1 = data_1[:,0], data_1[:,1]
         wavelengths_2, flux_2 = data_2[:,0], data_2[:,1]
-        #Lower and upper limits of overlapping region
+        #Lower and upper limits of overlapping region 
         lower_limit = max(np.nanmin(wavelengths_1), np.nanmin(wavelengths_2))
         upper_limit = min(np.nanmax(wavelengths_1), np.nanmax(wavelengths_2))
 
@@ -331,8 +331,8 @@ class HalphaLineFittingandSFRS:
 
         scaling_dist = interp_flux_in_2[valid_mask] / overlap_flux_in_1[valid_mask]
         scale_factor = np.median(scaling_dist)
-        #I don't know what the actual error should be - just guess the stddev
-        scale_factor_err = np.std(scaling_dist)
+        #The systematic error on the scale factor is around 8%
+        scale_factor_err = 0.08 * scale_factor
 
         #flux in grating 1 scaled to match flux in grating 2
         corrected_flux_in_1 = scale_factor * overlap_flux_in_1[valid_mask]
@@ -340,7 +340,9 @@ class HalphaLineFittingandSFRS:
         return corrected_flux_in_1, scale_factor_err, scale_factor
 
     def absorption_correction(self, obs_ha_flux, obs_hb_flux):
-        """Apply stellar absorption correction factors from Stanton+26"""
+        """Apply stellar absorption correction factors from Stanton+26
+        
+        These fluxes should be grating corrected"""
 
         corr_ha_flux = 1.001 * obs_ha_flux
         corr_hb_flux = 1.009 * obs_hb_flux
@@ -349,8 +351,10 @@ class HalphaLineFittingandSFRS:
     
     def dust_correction(self, obs_ha_flux, obs_hb_flux):
 
-        """Correct the intrinsic hydrogen fluxes for dust extinction, 
-        starting from the theoretical ratio Ha/Hb = 2.86"""
+        """Correct the hydrogen fluxes for dust extinction, 
+        starting from the theoretical ratio Ha/Hb = 2.86.
+        
+        These fluxes should be grating and absorption corrected"""
 
         #Intrinsic flux ratio
         Ha_Hb_intr = 2.86
@@ -373,7 +377,7 @@ class HalphaLineFittingandSFRS:
         """Calculate the SFR from the dust & absorption corrected Halpha luminosity"""
 
         #Need to specify the cosmology to accurately compute the distance
-        cosmology = FlatLambdaCDM(H0=70 * u.km / u.s / u.Mpc, Tcmb0=2.725 * u.K, Om0=0.3, Ode0 = 0.7)
+        cosmology = LambdaCDM(H0=70 * u.km / u.s / u.Mpc, Tcmb0=2.7 * u.K, Om0=0.3, Ode0 = 0.7)
 
         lumin_distance = cosmology.luminosity_distance(self.redshift).to(u.cm)
         #Remember flux units at present are 10^20 erg/s/cm^-2
@@ -383,129 +387,125 @@ class HalphaLineFittingandSFRS:
 
         return sfr_Ha
 
-    def monte_carlo(self, no_realisations = 500):
-        """Perform the analysis over numerous realisations to get uncertainties"""
-
-        if not self.valid:
-            return None
-        
-        mask_alpha = self.halpha_mask(self.redshift, self.wavelengths)
-        wavelengths_alpha = self.wavelengths[mask_alpha]
-        flux_alpha = self.flux[mask_alpha]
-        flux_err_alpha = self.flux_err[mask_alpha]
-
-        mask_beta = self.hbeta_mask(self.redshift, self.wavelengths)
-        wavelengths_beta = self.wavelengths[mask_beta]
-        flux_beta = self.flux[mask_beta]
-        flux_err_beta = self.flux_err[mask_beta]
-
-        fluxha_gauss_dist = np.zeros(no_realisations)
-        fluxhb_gauss_dist = np.zeros(no_realisations)
-        redshift_gauss_dist = np.zeros(no_realisations)
-
-        sfr_gauss_dist = np.zeros(no_realisations)
+    def line_arrays(self, line):
+        """Wavelengths, flux and error around one line, with chip gaps/NaNs removed
+        (same 'good' selection as model_fit, so realisations never contain NaNs)"""
+        if line == "Ha":
+            mask_function = self.halpha_mask
+        elif line == "Hb":
+            mask_function = self.hbeta_mask
+        else:
+            raise ValueError(f"Line isn't inputted correctly, you silly goose.")
     
+        good = (np.isfinite(self.flux) & (self.flux != 0)
+                & np.isfinite(self.flux_err) & (self.flux_err > 0))
+        mask = mask_function(self.redshift, self.wavelengths) & good
+        return self.wavelengths[mask], self.flux[mask], self.flux_err[mask]
 
-        #Initial guess of model for all N realisations
+    def monte_carlo(self, hb_fitter=None, no_realisations=500, apply_absorption=True):
+        """Perform the analysis over numerous realisations to get uncertainties.
+
+        self supplies the Halpha spectrum. hb_fitter supplies the Hbeta spectrum, for targets
+        where the lines are in different gratings. Leave it as None (or pass self) when both
+        lines are in this fitter's own file.
+
+        Each realisation:
+          1. perturb each line's spectrum by its flux errors and refit
+          2. (optional) perturb each line's flux by its grating scale factor uncertainty
+          3. stellar absorption correction, then dust correction, then SFR
+        """
+
+        if hb_fitter is None:
+            hb_fitter = self
+
+        if not (self.valid and hb_fitter.valid):
+            return None
+
+        #Initial fit of each line, from the fitter that actually holds that line
         fit_results_a = self.model_fit(line = "Ha")
-        fit_results_b = self.model_fit(line = "Hb")
+        fit_results_b = hb_fitter.model_fit(line = "Hb")
 
         if fit_results_a is None or fit_results_b is None:
             return None
-        
+
         model_guess_a, fitter_a = fit_results_a
         model_guess_b, fitter_b = fit_results_b
-        #Check if tying worked
-        #print(model_guess.stddev_1.value, model_guess.stddev_2.value)
-        #print(model_guess.mean_1.value, (6716/6731) * model_guess.mean_2.value)
 
-        #Check chi-squared of fit to see if we should go through with the Monte Carlo
+        #Check chi-squared of each fit (against its own spectrum) before going through with the Monte Carlo
         reduced_chi_squared_a = self.chi_squared_test(model_guess_a, line = "Ha")
-        print(f"Halpha reduced chi-squared for target {self.target_id} with disperser {self.disperser} ={reduced_chi_squared_a}" )
-        reduced_chi_squared_b = self.chi_squared_test(model_guess_b, line = "Hb")
-        print(f"Hbeta reduced chi-squared for target {self.target_id} with disperser {self.disperser} ={reduced_chi_squared_b}" )
+        reduced_chi_squared_b = hb_fitter.chi_squared_test(model_guess_b, line = "Hb")
+        print(f"Target {self.target_id}: Halpha ({self.disperser}) reduced chi-squared = {reduced_chi_squared_a:.2f}, "
+              f"Hbeta ({hb_fitter.disperser}) reduced chi-squared = {reduced_chi_squared_b:.2f}")
 
         if reduced_chi_squared_a > 2.0 or reduced_chi_squared_b > 2.0:
-            print(f"Chi-squared test failed for target {self.target_id} with disperser {self.disperser}.")
-            self.valid = False
+            print(f"Chi-squared test failed for target {self.target_id}.")
             return None
+
+        wavelengths_alpha, flux_alpha, flux_err_alpha = self.line_arrays("Ha")
+        wavelengths_beta, flux_beta, flux_err_beta = hb_fitter.line_arrays("Hb")
+
+        fluxha_gauss_dist = np.full(no_realisations, np.nan)
+        redshift_gauss_dist = np.full(no_realisations, np.nan)
+        sfr_gauss_dist = np.full(no_realisations, np.nan)
 
         #Run MC
         for i in range(no_realisations):
             realisation_alpha = np.random.normal(loc = flux_alpha, scale = flux_err_alpha)
             realisation_beta = np.random.normal(loc = flux_beta, scale = flux_err_beta)
 
-            initial_guess_alpha = model_guess_a.copy()
-            fit_to_model_alpha = fitter_a(initial_guess_alpha, wavelengths_alpha, realisation_alpha, weights = 1 / self.flux_err[mask_alpha], maxiter=100)
-            amp_ha, mean_ha, sigma_ha = fit_to_model_alpha.parameters[2:]
+            try:
+                fit_to_model_alpha = fitter_a(model_guess_a.copy(), wavelengths_alpha, realisation_alpha, weights = 1 / flux_err_alpha, maxiter=100)
+                fit_to_model_beta = fitter_b(model_guess_b.copy(), wavelengths_beta, realisation_beta, weights = 1 / flux_err_beta, maxiter=100)
+            except Exception:
+                #Leave this realisation as NaN, the nan-aware statistics below ignore it
+                continue
 
-            initial_guess_beta = model_guess_b.copy()
-            fit_to_model_beta = fitter_b(initial_guess_beta, wavelengths_beta, realisation_beta, weights = 1 / self.flux_err[mask_beta], maxiter=100)
+            amp_ha, mean_ha, sigma_ha = fit_to_model_alpha.parameters[2:]
             amp_hb, mean_hb, sigma_hb = fit_to_model_beta.parameters[2:]
 
-            #Apply corrections
             ha_uncorr_flux = amp_ha * sigma_ha * np.sqrt(2 * np.pi)
             hb_uncorr_flux = amp_hb * sigma_hb * np.sqrt(2 * np.pi)
 
-            #Dust correction
-            ha_intr_flux, hb_intr_flux = self.dust_correction(ha_uncorr_flux, hb_uncorr_flux)
+            #Grating scale factor uncertainty - relative scale error = 8%
+            ha_uncorr_flux = ha_uncorr_flux * np.random.normal(1.0, 0.08)
+            hb_uncorr_flux = hb_uncorr_flux * np.random.normal(1.0, 0.08)
 
-            #Convert to SFR
+            #Observed -> absorption corrected -> dust corrected
+            if apply_absorption:
+                ha_uncorr_flux, hb_uncorr_flux = self.absorption_correction(ha_uncorr_flux, hb_uncorr_flux)
+            with np.errstate(invalid = "ignore", divide = "ignore"):
+                ha_intr_flux, hb_intr_flux = self.dust_correction(ha_uncorr_flux, hb_uncorr_flux)
+
+            #Convert to SFR (get_sfr may return an astropy Quantity, keep just the number)
             sfr_ha = self.get_sfr(ha_intr_flux)
+            sfr_ha = getattr(sfr_ha, "value", sfr_ha)
 
             sfr_gauss_dist[i] = sfr_ha
             fluxha_gauss_dist[i] = ha_intr_flux
             redshift_gauss_dist[i] = mean_ha / 6563 - 1
 
-        #Take medians and errors from distributions
+        n_good = np.count_nonzero(np.isfinite(sfr_gauss_dist))
+        if n_good == 0:
+            print(f"Target {self.target_id}: no successful Monte Carlo realisations")
+            return None
+        print(f"Target {self.target_id}: {n_good}/{no_realisations} realisations usable")
 
+        #Take medians and errors from distributions
         fluxha = np.nanmedian(fluxha_gauss_dist)
         fluxha_error_upper = np.nanpercentile(fluxha_gauss_dist, 84) - fluxha
         fluxha_error_lower = fluxha - np.nanpercentile(fluxha_gauss_dist, 16)
         fluxha_error = (fluxha_error_upper + fluxha_error_lower) / 2
 
-        redshift_median = np.nanmedian(redshift_gauss_dist)
-        redshift_error_upper = np.nanpercentile(redshift_gauss_dist, 84) - redshift_median
-        redshift_error_lower = redshift_median - np.nanpercentile(redshift_gauss_dist, 16)
-        
         redshift = np.nanmedian(redshift_gauss_dist)
+        redshift_error_upper = np.nanpercentile(redshift_gauss_dist, 84) - redshift
+        redshift_error_lower = redshift - np.nanpercentile(redshift_gauss_dist, 16)
         redshift_error = (redshift_error_upper + redshift_error_lower) / 2
 
-        sfr = sfr_median = np.nanmedian(sfr_gauss_dist)
-        sfr_error_upper = np.nanpercentile(sfr_gauss_dist, 84) - sfr_median
-        sfr_error_lower = sfr_median - np.nanpercentile(sfr_gauss_dist, 16)
+        sfr = np.nanmedian(sfr_gauss_dist)
+        sfr_error_upper = np.nanpercentile(sfr_gauss_dist, 84) - sfr
+        sfr_error_lower = sfr - np.nanpercentile(sfr_gauss_dist, 16)
 
-        print(f"SFR = {sfr_median} + {sfr_error_upper} -{sfr_error_lower} solar masses yr^-1")
+        print(f"SFR = {sfr} + {sfr_error_upper} -{sfr_error_lower} solar masses yr^-1")
 
         return (fluxha, fluxha_error,
                 redshift, redshift_error, sfr, sfr_error_upper, sfr_error_lower)
-
-        
-
-
-    
-
-    
-
-
-
-
-
-
-
-        
-
-
-
-
-
-        
-
-
-
-
-
-
-
-        
-    
